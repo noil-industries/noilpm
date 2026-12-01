@@ -224,6 +224,45 @@ static int target_of(const char *link, path target)
 	return 1;
 }
 
+static int package_entry(const struct dirent *entry)
+{
+	return strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..");
+}
+
+static void list_packages(const char *state, const char *bundled)
+{
+	path current, snapshot, cached;
+	const char *repo = bundled;
+	int lock = open(state, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (lock < 0 && errno != ENOENT)
+		sysfail(state);
+	if (lock >= 0) {
+		if (flock(lock, LOCK_SH) < 0)
+			sysfail(state);
+		join(current, state, "current");
+		if (target_of(current, snapshot)) {
+			join(cached, state, snapshot);
+			repo = cached;
+		}
+	}
+
+	struct dirent **packages;
+	int count = scandir(repo, &packages, package_entry, alphasort);
+	if (count < 0)
+		sysfail(repo);
+	for (int i = 0; i < count; i++) {
+		const char *name = packages[i]->d_name;
+		valid_name(name);
+		puts(name);
+		free(packages[i]);
+	}
+	free(packages);
+	if (lock >= 0)
+		close(lock);
+	if (fflush(stdout) == EOF || ferror(stdout))
+		sysfail("listing packages");
+}
+
 static void update(const char *repo)
 {
 	DIR *d = entries(repo);
@@ -349,27 +388,35 @@ static void collect(void)
 
 int main(int argc, char **argv)
 {
-	const char *usage = "Usage: noilpm update [REPOSITORY] | install NAME | uninstall NAME | upgrade [NAME]";
+	const char *usage = "Usage: noilpm list | update [REPOSITORY] | install NAME | uninstall NAME | upgrade [NAME]";
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
 		puts(usage);
 		return 0;
 	}
 	const char *action = argc > 1 ? argv[1] : "";
+	int list = !strcmp(action, "list");
 	int refresh = !strcmp(action, "update");
 	int upgrade = !strcmp(action, "upgrade");
-	if (!(refresh || upgrade || !strcmp(action, "install") || !strcmp(action, "uninstall")) ||
-	    argc > 3 || argc < ((refresh || upgrade) ? 2 : 3))
-		fail("%s", usage);
-	if (!refresh && argc == 3)
-		valid_name(argv[2]);
 	const char *root = getenv("NOILPM_ROOT");
 	if (!root || !*root)
 		root = "/";
 	path opt, state, repo, bundled;
 	join(opt, root, "opt");
 	join(state, opt, "noilpm");
-	if (refresh) {
+	if (refresh || list)
 		join(bundled, root, "usr/share/noilpm/repository");
+	if (list) {
+		if (argc != 2)
+			fail("%s", usage);
+		list_packages(state, bundled);
+		return 0;
+	}
+	if (!(refresh || upgrade || !strcmp(action, "install") || !strcmp(action, "uninstall")) ||
+	    argc > 3 || argc < ((refresh || upgrade) ? 2 : 3))
+		fail("%s", usage);
+	if (!refresh && argc == 3)
+		valid_name(argv[2]);
+	if (refresh) {
 		const char *source = argc == 3 ? argv[2] : bundled;
 		if (!realpath(source, repo))
 			sysfail(source);
