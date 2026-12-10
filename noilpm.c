@@ -386,77 +386,159 @@ static void collect(void)
 	closedir(d);
 }
 
+// argc counts the arguments, including the program name. argv holds their strings.
 int main(int argc, char **argv)
 {
-	const char *usage = "Usage: noilpm list | update [REPOSITORY] | install NAME | uninstall NAME | upgrade [NAME]";
+	// Keep the accepted command forms in one string for help and error messages.
+	const char *usage =
+		"Usage: noilpm list | update [REPOSITORY] | install NAME"
+		" | uninstall NAME | upgrade [NAME]";
+
+	// Match --help only when it is the sole argument. strcmp returns zero on a match.
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
+		// Print the usage text and a newline.
 		puts(usage);
+		// Exit successfully after showing help.
 		return 0;
 	}
+
+	// Use the first argument as the command, or an empty string if it is missing.
 	const char *action = argc > 1 ? argv[1] : "";
+	// Record whether the user requested a package listing.
 	int list = !strcmp(action, "list");
+	// Record whether the user requested a repository update.
 	int refresh = !strcmp(action, "update");
+	// Record whether the user requested a package upgrade.
 	int upgrade = !strcmp(action, "upgrade");
+
+	// Read the root directory override from the environment.
 	const char *root = getenv("NOILPM_ROOT");
+	// Check whether the variable is unset or contains an empty string.
 	if (!root || !*root)
+		// Default to the filesystem root.
 		root = "/";
+
+	// Reserve storage for the four paths used below.
 	path opt, state, repo, bundled;
+	// Build the path to opt under the chosen root.
 	join(opt, root, "opt");
+	// Build the package manager's state path under opt.
 	join(state, opt, "noilpm");
+	// Both update and list can use the bundled repository.
 	if (refresh || list)
+		// Build its path under the chosen root.
 		join(bundled, root, "usr/share/noilpm/repository");
+
+	// List packages before setting up for commands that change state.
 	if (list) {
+		// The list command takes no additional arguments.
 		if (argc != 2)
+			// Print the usage error and exit.
 			fail("%s", usage);
+		// Print names from the current snapshot, or the bundled repository as a fallback.
 		list_packages(state, bundled);
+		// Exit successfully after listing packages.
 		return 0;
 	}
-	if (!(refresh || upgrade || !strcmp(action, "install") || !strcmp(action, "uninstall")) ||
+
+	// Reject unknown commands. The update and upgrade commands take an optional argument.
+	// install and uninstall each require exactly one package name.
+	if (!(refresh || upgrade || !strcmp(action, "install") ||
+	      !strcmp(action, "uninstall")) ||
 	    argc > 3 || argc < ((refresh || upgrade) ? 2 : 3))
 		fail("%s", usage);
+
+	// Only update takes a repository path. Other commands take a package name.
 	if (!refresh && argc == 3)
+		// Validate the name before using it.
 		valid_name(argv[2]);
+
+	// Resolve the update source before changing the working directory.
 	if (refresh) {
+		// Use the supplied repository path or fall back to the bundled one.
 		const char *source = argc == 3 ? argv[2] : bundled;
+		// Write the canonical absolute path into repo and check for failure.
 		if (!realpath(source, repo))
+			// Report the system error for the source path and exit.
 			sysfail(source);
 	}
+
+	// Mask out group and other write permissions on newly created files and directories.
 	umask(022);
+	// Ensure the opt directory exists.
 	directory(opt);
+	// Ensure the package manager's state directory exists.
 	directory(state);
+	// Make state the working directory for subsequent relative paths.
 	if (chdir(state) < 0)
+		// Report the failure to enter the directory.
 		sysfail(state);
+
+	// Open the current directory to get a file descriptor for locking.
 	int lock = open(".", O_RDONLY);
-	if (lock < 0 || flock(lock, LOCK_EX) < 0 || fstat(lock, &state_inode) < 0)
+	// Check the descriptor, acquire an exclusive lock, then save the directory metadata.
+	if (lock < 0 || flock(lock, LOCK_EX) < 0 ||
+	    fstat(lock, &state_inode) < 0)
+		// Report the system error associated with the state directory.
 		sysfail(state);
+
+	// Ensure the bin directory exists inside the state directory.
 	directory("bin");
+	// Remove any leftover staging directory on normal exit.
 	atexit(cleanup);
+
+	// Dispatch the update command.
 	if (refresh)
+		// Update from the resolved repository path.
 		update(repo);
+	// A package name selects a single-package operation.
 	else if (argc == 3)
+		// Install, uninstall, or upgrade the named package.
 		change(action, argv[2]);
+	// The remaining case is upgrade with no package name.
 	else {
+		// Open the installed-package directory for iteration.
 		DIR *d = entries("bin");
+		// Hold the current entry's name.
 		const char *name;
-		/* Snapshot the names first: upgrades replace directory entries. */
+
+		// Save names before upgrades replace directory entries.
 		char **names = NULL;
+		// Track how many names have been saved.
 		size_t count = 0;
+		// Read names until the directory ends, skipping "." and "..".
 		while ((name = next(d))) {
+			// Grow the array by one pointer.
 			char **p = realloc(names, (count + 1) * sizeof(*names));
+			// If resizing succeeded, copy the name and check that allocation too.
 			if (!p || !(p[count] = strdup(name)))
+				// Report an allocation failure and exit.
 				sysfail("upgrade");
+			// Keep the resized array, which realloc may have moved.
 			names = p;
+			// Count the newly saved name.
 			count++;
 		}
+		// Close the directory before upgrades start replacing entries.
 		closedir(d);
+
+		// Visit every package name in the snapshot.
 		for (size_t i = 0; i < count; i++) {
+			// Upgrade this package.
 			change(action, names[i]);
+			// Release the copied name.
 			free(names[i]);
 		}
+		// Release the array of pointers.
 		free(names);
+		// Check whether the snapshot of installed names is empty.
 		if (!count)
+			// Tell the user there was nothing to upgrade.
 			puts("No installed packages.");
 	}
+
+	// Remove old repository snapshots that no installed command uses.
 	collect();
+	// Exit successfully. The registered cleanup function runs on exit.
 	return 0;
 }
