@@ -229,23 +229,32 @@ static int package_entry(const struct dirent *entry)
 	return strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..");
 }
 
-static void list_packages(const char *state, const char *bundled)
+/* Readers must not initialize the state directory or refresh the snapshot. */
+static int lock_state(const char *state)
 {
-	path current, snapshot, cached;
-	const char *repo = bundled;
 	int lock = open(state, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
 	if (lock < 0 && errno != ENOENT)
 		sysfail(state);
-	if (lock >= 0) {
-		if (flock(lock, LOCK_SH) < 0)
-			sysfail(state);
-		join(current, state, "current");
-		if (target_of(current, snapshot)) {
-			join(cached, state, snapshot);
-			repo = cached;
-		}
-	}
+	if (lock >= 0 && flock(lock, LOCK_SH) < 0)
+		sysfail(state);
+	return lock;
+}
 
+static const char *repository(const char *state, const char *bundled, path cached)
+{
+	path current, snapshot;
+	join(current, state, "current");
+	if (!target_of(current, snapshot))
+		return bundled;
+	join(cached, state, snapshot);
+	return cached;
+}
+
+static void list_packages(const char *state, const char *bundled)
+{
+	path cached;
+	int lock = lock_state(state);
+	const char *repo = repository(state, bundled, cached);
 	struct dirent **packages;
 	int count = scandir(repo, &packages, package_entry, alphasort);
 	if (count < 0)
@@ -263,6 +272,15 @@ static void list_packages(const char *state, const char *bundled)
 		sysfail("listing packages");
 }
 
+static void check_entry(const char *files, const char *name)
+{
+	path cmd;
+	join(cmd, files, name);
+	struct stat st = inspect(cmd);
+	if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111))
+		fail("missing executable entry point: %s", cmd);
+}
+
 static void update(const char *repo)
 {
 	DIR *d = entries(repo);
@@ -273,7 +291,7 @@ static void update(const char *repo)
 		sysfail("mkdtemp");
 	}
 	while ((name = next(d))) {
-		path src, dst, from, to, cmd;
+		path src, dst, from, to;
 		valid_name(name);
 		join(src, repo, name);
 		join(dst, staging, name);
@@ -288,10 +306,7 @@ static void update(const char *repo)
 		join(from, src, "files");
 		join(to, dst, "files");
 		copy_tree(from, to, 0);
-		join(cmd, to, name);
-		struct stat st = inspect(cmd);
-		if (!S_ISREG(st.st_mode) || !(st.st_mode & 0111))
-			fail("missing executable entry point: %s", cmd);
+		check_entry(to, name);
 	}
 	closedir(d);
 	if (chmod(staging, 0755) < 0)
@@ -299,6 +314,122 @@ static void update(const char *repo)
 	publish(staging, "current");
 	*staging = 0;
 	puts("Repository updated.");
+}
+
+/* Valid revisions start at one. Zero means the package is absent. */
+static unsigned long available_revision(const char *pkg, const char *name)
+{
+	struct stat st;
+	if (lstat(pkg, &st) < 0) {
+		if (errno == ENOENT)
+			return 0;
+		sysfail(pkg);
+	}
+	if (!S_ISDIR(st.st_mode))
+		fail("expected package directory: %s", pkg);
+	path files;
+	join(files, pkg, "files");
+	check_entry(files, name);
+	return revision(pkg);
+}
+
+static int compare_names(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void report_item(FILE *json, const char *label, const char *name)
+{
+	if (!json) {
+		printf("%s %s\n", label, name);
+		return;
+	}
+	/* Names have passed valid_name and labels are fixed literals. */
+	fprintf(json, "%s{\"name\":\"%s\",\"state\":\"%s\"}",
+		ftell(json) ? "," : "", name, label);
+}
+
+/* Report extra commands separately. They are never removal candidates. */
+static size_t unrequested(const char *bin, char **names, size_t count, FILE *json)
+{
+	struct dirent **entries;
+	int n = scandir(bin, &entries, package_entry, alphasort);
+	if (n < 0) {
+		if (errno == ENOENT)
+			return 0;
+		sysfail(bin);
+	}
+	qsort(names, count, sizeof(*names), compare_names);
+	size_t extra = 0;
+	for (int i = 0; i < n; i++) {
+		char *name = entries[i]->d_name;
+		valid_name(name);
+		if (!bsearch(&name, names, count, sizeof(*names), compare_names)) {
+			report_item(json, "Unrequested", name);
+			extra++;
+		}
+		free(entries[i]);
+	}
+	free(entries);
+	return extra;
+}
+
+static int report(const char *state, const char *bundled, char **names, int plan, int structured)
+{
+	char *items = NULL;
+	size_t length = 0;
+	FILE *json = structured ? open_memstream(&items, &length) : NULL;
+	if (structured && !json)
+		sysfail("opening JSON output");
+	int lock = lock_state(state);
+	path bin, cached, link, target, pkg;
+	join(bin, state, "bin");
+	const char *repo = NULL;
+	size_t installed = 0, missing = 0, unavailable = 0;
+	for (char **p = names; *p; p++) {
+		join(link, bin, *p);
+		if (target_of(link, target)) {
+			report_item(json, "Installed", *p);
+			installed++;
+		} else if (!plan) {
+			report_item(json, "Missing", *p);
+			missing++;
+		} else {
+			if (!repo)
+				repo = repository(state, bundled, cached);
+			join(pkg, repo, *p);
+			if (available_revision(pkg, *p)) {
+				report_item(json, "Install", *p);
+				missing++;
+			} else {
+				report_item(json, "Unavailable", *p);
+				unavailable++;
+			}
+		}
+	}
+	size_t extra = plan ? 0 : unrequested(bin, names, installed + missing, json);
+	if (json) {
+		if (ferror(json) || fclose(json))
+			sysfail("writing JSON output");
+		printf("{\"packages\":[%s],\"summary\":{\"installed\":%zu,",
+			length ? items : "", installed);
+		if (plan)
+			printf("\"install\":%zu,\"unavailable\":%zu}}\n", missing, unavailable);
+		else
+			printf("\"missing\":%zu,\"unrequested\":%zu}}\n", missing, extra);
+		free(items);
+	} else if (plan) {
+		printf("%zu to install, %zu installed, %zu unavailable\n",
+			missing, installed, unavailable);
+	} else {
+		printf("%zu installed, %zu missing, %zu unrequested\n",
+			installed, missing, extra);
+	}
+	if (lock >= 0)
+		close(lock);
+	if (fflush(stdout) == EOF || ferror(stdout))
+		sysfail("reporting packages");
+	return unavailable || (!plan && missing) ? 3 : 0;
 }
 
 static void change(const char *action, const char *name)
@@ -318,21 +449,22 @@ static void change(const char *action, const char *name)
 	int upgrade = !strcmp(action, "upgrade");
 	if (upgrade && !installed)
 		fail("%s is not installed", name);
+	if (installed && !strcmp(action, "ensure")) {
+		printf("Already installed %s\n", name);
+		return;
+	}
 	if (!upgrade && installed)
 		fail("%s is already installed", name);
 	if (!target_of("current", snapshot))
 		fail("run noilpm update first");
 	join(pkg, snapshot, name);
-	struct stat st;
-	if (lstat(pkg, &st) < 0) {
-		if (errno != ENOENT)
-			sysfail(pkg);
+	unsigned long v = available_revision(pkg, name);
+	if (!v) {
 		if (!upgrade)
 			fail("%s is unavailable", name);
 		printf("Keeping %s (absent from repository)\n", name);
 		return;
 	}
-	unsigned long v = revision(pkg);
 	if (upgrade) {
 		char *suffix = strrchr(old, '/');
 		if (strncmp(old, "../snapshot.", 12) || !suffix || strcmp(suffix + 1, name))
@@ -354,6 +486,28 @@ static void change(const char *action, const char *name)
 	join(target, files, name);
 	publish(target, link);
 	printf("%s %s %lu\n", upgrade ? "Upgraded" : "Installed", name, v);
+}
+
+/* Hold the state lock across both passes so the snapshot cannot change. */
+static void ensure_packages(const char *bundled, char **names)
+{
+	path link, target, pkg;
+	int ready = 0;
+	for (char **p = names; *p; p++) {
+		join(link, "bin", *p);
+		if (target_of(link, target))
+			continue;
+		if (!ready) {
+			if (!target_of("current", target))
+				update(bundled);
+			ready = 1;
+		}
+		join(pkg, "current", *p);
+		if (!available_revision(pkg, *p))
+			fail("%s is unavailable", *p);
+	}
+	for (char **p = names; *p; p++)
+		change("ensure", *p);
 }
 
 /* Old snapshots stay available while any installed command uses them. */
@@ -392,7 +546,8 @@ int main(int argc, char **argv)
 	// Keep the accepted command forms in one string for help and error messages.
 	const char *usage =
 		"Usage: noilpm list | update [REPOSITORY] | install NAME"
-		" | uninstall NAME | upgrade [NAME]";
+		" | ensure NAME... | uninstall NAME | upgrade [NAME]"
+		" | plan [--json] [NAME...] | status [--json] [NAME...]";
 
 	// Match --help only when it is the sole argument. strcmp returns zero on a match.
 	if (argc == 2 && !strcmp(argv[1], "--help")) {
@@ -410,6 +565,31 @@ int main(int argc, char **argv)
 	int refresh = !strcmp(action, "update");
 	// Record whether the user requested a package upgrade.
 	int upgrade = !strcmp(action, "upgrade");
+	int ensure = !strcmp(action, "ensure");
+	int plan = !strcmp(action, "plan");
+	int status = !strcmp(action, "status");
+	int json = (plan || status) && argc > 2 && !strcmp(argv[2], "--json");
+
+	// Validate every package name before creating state or loading a repository.
+	if (list) {
+		if (argc != 2)
+			fail("%s", usage);
+	} else if (refresh || upgrade) {
+		if (argc > 3)
+			fail("%s", usage);
+	} else if (ensure) {
+		if (argc < 3)
+			fail("%s", usage);
+	} else if (!strcmp(action, "install") || !strcmp(action, "uninstall")) {
+		if (argc != 3)
+			fail("%s", usage);
+	} else if (!plan && !status) {
+		fail("%s", usage);
+	}
+	if (!refresh) {
+		for (int i = 2 + json; i < argc; i++)
+			valid_name(argv[i]);
+	}
 
 	// Read the root directory override from the environment.
 	const char *root = getenv("NOILPM_ROOT");
@@ -418,40 +598,31 @@ int main(int argc, char **argv)
 		// Default to the filesystem root.
 		root = "/";
 
-	// Reserve storage for the four paths used below.
-	path opt, state, repo, bundled;
+	path opt, state, repo, bundled, absolute_root;
+	// The bundle may be offline. Resolve only the root before chdir.
+	if (ensure && *root != '/') {
+		if (!realpath(root, absolute_root))
+			sysfail(root);
+		root = absolute_root;
+	}
 	// Build the path to opt under the chosen root.
 	join(opt, root, "opt");
 	// Build the package manager's state path under opt.
 	join(state, opt, "noilpm");
-	// Both update and list can use the bundled repository.
-	if (refresh || list)
+	if (refresh || list || ensure || plan || status)
 		// Build its path under the chosen root.
 		join(bundled, root, "usr/share/noilpm/repository");
 
+	if (plan || status)
+		return report(state, bundled, argv + 2 + json, plan, json);
+
 	// List packages before setting up for commands that change state.
 	if (list) {
-		// The list command takes no additional arguments.
-		if (argc != 2)
-			// Print the usage error and exit.
-			fail("%s", usage);
 		// Print names from the current snapshot, or the bundled repository as a fallback.
 		list_packages(state, bundled);
 		// Exit successfully after listing packages.
 		return 0;
 	}
-
-	// Reject unknown commands. The update and upgrade commands take an optional argument.
-	// install and uninstall each require exactly one package name.
-	if (!(refresh || upgrade || !strcmp(action, "install") ||
-	      !strcmp(action, "uninstall")) ||
-	    argc > 3 || argc < ((refresh || upgrade) ? 2 : 3))
-		fail("%s", usage);
-
-	// Only update takes a repository path. Other commands take a package name.
-	if (!refresh && argc == 3)
-		// Validate the name before using it.
-		valid_name(argv[2]);
 
 	// Resolve the update source before changing the working directory.
 	if (refresh) {
@@ -491,6 +662,8 @@ int main(int argc, char **argv)
 	if (refresh)
 		// Update from the resolved repository path.
 		update(repo);
+	else if (ensure)
+		ensure_packages(bundled, argv + 2);
 	// A package name selects a single-package operation.
 	else if (argc == 3)
 		// Install, uninstall, or upgrade the named package.
